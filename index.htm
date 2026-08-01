@@ -320,30 +320,14 @@ function ProfileModal({ session, isAdmin, myName, myBranch, onClose, onUpdated, 
   const [resetTarget, setResetTarget] = useState(null);
   const [resetBusy, setResetBusy] = useState(false);
 
-  // 統一呼叫 Edge Function 的小工具
-  async function callAdminFn(payload) {
-    const { data: { session: curSession } } = await sb.auth.getSession();
-    const res = await fetch(EDGE_FN_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "apikey": SUPABASE_KEY,
-        "Authorization": `Bearer ${curSession.access_token}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const result = await res.json();
-    if (!res.ok) throw new Error(result.error || "操作失敗");
-    return result;
-  }
-
   async function loadMembers() {
     setMembersLoading(true);
     try {
-      const result = await callAdminFn({ action: "list_members" });
-      setMembers(result.members || []);
+      const { data, error } = await sb.from("profiles").select("id, full_name, branch, role").order("full_name");
+      if (error) throw error;
+      setMembers(data || []);
     } catch (e) {
-      setToast(e.message || "成員列表載入失敗");
+      setToast("成員列表載入失敗：" + (e.message || String(e)));
     }
     setMembersLoading(false);
   }
@@ -400,26 +384,20 @@ function ProfileModal({ session, isAdmin, myName, myBranch, onClose, onUpdated, 
 
   async function handleResetMemberPassword(member) {
     setResetBusy(true);
-    try {
-      await callAdminFn({ action: "reset_password", target_user_id: member.id });
-      setToast(`已將「${member.full_name || "該成員"}」的密碼重設為 000000`);
-    } catch (e) {
-      setToast(e.message || "重設失敗，請check網路連線");
-    }
+    setToast("重設密碼功能需要 Edge Function，目前暫時停用中");
     setResetBusy(false);
     setResetTarget(null);
   }
 
   async function updateMemberBranch(memberId, newBranch) {
-    // 先樂觀更新畫面，失敗再復原，介面反應比較快
     const prevMembers = members;
     setMembers(prev => prev.map(m => m.id === memberId ? { ...m, branch: newBranch } : m));
-    try {
-      await callAdminFn({ action: "update_branch", target_user_id: memberId, branch: newBranch });
-      setToast("分院已更新");
-    } catch (e) {
+    const { error } = await sb.from("profiles").update({ branch: newBranch }).eq("id", memberId);
+    if (error) {
       setMembers(prevMembers);
-      setToast(e.message || "分院更新失敗");
+      setToast("分院更新失敗（請確認 RLS 設定）");
+    } else {
+      setToast("分院已更新");
     }
   }
 
@@ -679,7 +657,7 @@ function AuthScreen({ onAuthed, forceRecovery, onRecoveryDone }) {
   return (
     <div style={{ minHeight:"100vh", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", background:C.bg, padding:"24px" }}>
       <img src="https://www.jinhetcm.com.tw/images/_tw/logo.png" alt="錦禾中醫" style={{ height:56, marginBottom:10, objectFit:"contain" }} />
-      <div style={{ fontWeight:800, fontSize:21, color:C.header, marginBottom:28 }}>倉庫叫貨</div>
+      <div style={{ fontWeight:800, fontSize:21, color:C.header, marginBottom:28 }}>錦禾倉庫叫貨</div>
 
       <div style={{ width:"100%", maxWidth:340, background:C.surface, borderRadius:16, padding:"24px 20px", border:`1px solid ${C.border}` }}>
 
@@ -769,6 +747,9 @@ function App() {
   const [search,   setSearch]   = useState("");
   const [historySearch, setHistorySearch] = useState("");
   const [summaryDetail, setSummaryDetail] = useState(null);
+  const [summaryYear,  setSummaryYear]  = useState(() => new Date().getFullYear());
+  const [summaryMonth, setSummaryMonth] = useState(() => new Date().getMonth() + 1); // 1-12，null 代表看整季
+  const [summaryQuarter, setSummaryQuarter] = useState(null); // null | 1 | 2 | 3 | 4
   const [tab,      setTab]      = useState("order");
   const [toast,    setToast]    = useState("");
 
@@ -858,7 +839,32 @@ function App() {
         sbGet(SK_ORDERS),
       ]);
 
-      if (cloudProducts) { setProducts(cloudProducts); localSave(SK_PRODUCTS, cloudProducts); }
+      if (cloudProducts) {
+        // 自動修復：同一區域內若有重複的 order 值，重新指派連續整數
+        const fixedProducts = (() => {
+          const byZone = {};
+          cloudProducts.forEach(p => {
+            if (!byZone[p.zone]) byZone[p.zone] = [];
+            byZone[p.zone].push(p);
+          });
+          const result = [];
+          Object.values(byZone).forEach(zProds => {
+            const sorted = [...zProds].sort((a, b) => (a.order || 0) - (b.order || 0) || a.id - b.id);
+            const orders = sorted.map(p => p.order);
+            const hasDupes = new Set(orders).size !== orders.length;
+            if (hasDupes) {
+              sorted.forEach((p, i) => result.push({ ...p, order: i + 1 }));
+            } else {
+              sorted.forEach(p => result.push(p));
+            }
+          });
+          return result;
+        })();
+        const hadFix = JSON.stringify(fixedProducts) !== JSON.stringify(cloudProducts);
+        setProducts(fixedProducts);
+        localSave(SK_PRODUCTS, fixedProducts);
+        if (hadFix) await sbSet(SK_PRODUCTS, fixedProducts); // 順便把修復後的資料存回雲端
+      }
       if (cloudZones)    { setZones(cloudZones);       localSave(SK_ZONES,    cloudZones); }
       if (cloudOrders)   { setOrders(cloudOrders);     localSave(SK_ORDERS,   cloudOrders); }
 
@@ -954,16 +960,37 @@ function App() {
     if (!activeZone) return [];
     return products
       .filter(p => p.zone === activeZone)
-      .sort((a, b) => (a.order || 0) - (b.order || 0));
+      .sort((a, b) => (a.order || 0) - (b.order || 0) || String(a.id).localeCompare(String(b.id)));
   }, [products, activeZone]);
 
   // ── 管理員：當月所有分院叫貨加總 ─────────────────────────────────────────
   const currentMonthLabel = useMemo(() => `${new Date().getMonth() + 1}月`, []);
 
+  // 計算目前選取的月份清單（單月 or 整季）
+  const summaryMonthList = useMemo(() => {
+    if (summaryQuarter !== null) {
+      return [[1,2,3],[4,5,6],[7,8,9],[10,11,12]][summaryQuarter - 1];
+    }
+    return summaryMonth ? [summaryMonth] : [];
+  }, [summaryMonth, summaryQuarter]);
+
+  const summaryTitle = useMemo(() => {
+    if (summaryQuarter !== null) {
+      const q = [[1,2,3],[4,5,6],[7,8,9],[10,11,12]][summaryQuarter - 1];
+      return `第${summaryQuarter}季（${q[0]}～${q[2]}月）`;
+    }
+    return summaryMonth ? `${summaryMonth}月` : "";
+  }, [summaryMonth, summaryQuarter]);
+
   const monthlySummary = useMemo(() => {
-    const thisMonthOrders = orders.filter(o => o.monthLabel === currentMonthLabel);
-    const map = {}; // name -> { name, unit, qty, branches: { branchName: qty } }
-    thisMonthOrders.forEach(o => {
+    const selectedLabels = summaryMonthList.map(m => `${m}月`);
+    const filteredOrders = orders.filter(o => {
+      if (!selectedLabels.includes(o.monthLabel)) return false;
+      const yr = o.time ? parseInt(o.time.split("/")[0]) : new Date().getFullYear();
+      return yr === summaryYear;
+    });
+    const map = {};
+    filteredOrders.forEach(o => {
       const branchName = o.branch || "內湖";
       o.items.forEach(item => {
         if (!map[item.name]) map[item.name] = { name: item.name, unit: item.unit, qty: 0, branches: {} };
@@ -972,11 +999,11 @@ function App() {
       });
     });
     return Object.values(map).sort((a, b) => a.name.localeCompare(b.name, "zh-TW"));
-  }, [orders, currentMonthLabel]);
+  }, [orders, summaryMonthList, summaryYear]);
 
   const monthlySummaryText = useMemo(() =>
-    `${currentMonthLabel}叫貨\n` + monthlySummary.map(i => `${i.name} * ${i.qty}${i.unit}`).join("\n"),
-    [monthlySummary, currentMonthLabel]
+    `${summaryYear}年 ${summaryTitle} 叫貨總覽\n` + monthlySummary.map(i => `${i.name} * ${i.qty}${i.unit}`).join("\n"),
+    [monthlySummary, summaryTitle, summaryYear]
   );
 
   // ── Order submit ──────────────────────────────────────────────────────────
@@ -1068,19 +1095,30 @@ function App() {
     setToast("已刪除！");
   }
 
-  function moveItem(id, dir) {
-    const zProds = [...zoneProducts];
-    const idx = zProds.findIndex(p => p.id === id);
-    if (idx < 0) return;
+  function moveItem(idx, dir) {
     const swapIdx = idx + dir;
-    if (swapIdx < 0 || swapIdx >= zProds.length) return;
-    const newOrder = zProds[idx].order;
-    const swapOrder = zProds[swapIdx].order;
-    updateProducts(prev => prev.map(p => {
-      if (p.id === zProds[idx].id)   return { ...p, order: swapOrder };
-      if (p.id === zProds[swapIdx].id) return { ...p, order: newOrder };
-      return p;
-    }));
+    if (swapIdx < 0 || swapIdx >= zoneProducts.length) return;
+
+    const idA = zoneProducts[idx].id;
+    const idB = zoneProducts[swapIdx].id;
+
+    // 把整個區域品項的 id 按目前順序記下來
+    const zoneProdIds = zoneProducts.map(p => p.id);
+
+    updateProducts(prev => {
+      // 先把這個區域所有品項都指派連續 order（消除歷史殘留的混亂 order 值）
+      let result = prev.map(p => {
+        const pos = zoneProdIds.findIndex(zid => String(zid) === String(p.id));
+        if (pos === -1) return p;
+        return { ...p, order: pos + 1 };
+      });
+      // 再把 idx 和 swapIdx 兩個品項的 order 互換
+      return result.map(p => {
+        if (String(p.id) === String(idA)) return { ...p, order: swapIdx + 1 };
+        if (String(p.id) === String(idB)) return { ...p, order: idx + 1 };
+        return p;
+      });
+    });
   }
 
   function handleTouchStart(id) {
@@ -1399,9 +1437,9 @@ function App() {
                     <div style={{ display:"flex", gap:5, flexShrink:0, alignItems:"center" }}>
                       {longPressId !== null ? (
                         <>
-                          <button onClick={() => moveItem(p.id, -1)} disabled={idx === 0}
+                          <button onClick={() => moveItem(idx, -1)} disabled={idx === 0}
                             style={{ background: idx === 0 ? C.border : C.light, border:"none", borderRadius:8, padding:"6px 8px", cursor: idx === 0 ? "default" : "pointer", color: idx === 0 ? C.light : C.primary, display:"flex", opacity: idx === 0 ? 0.4 : 1 }}><IcoUp /></button>
-                          <button onClick={() => moveItem(p.id, 1)} disabled={idx === zoneProducts.length - 1}
+                          <button onClick={() => moveItem(idx, 1)} disabled={idx === zoneProducts.length - 1}
                             style={{ background: idx === zoneProducts.length-1 ? C.border : C.light, border:"none", borderRadius:8, padding:"6px 8px", cursor: idx === zoneProducts.length-1 ? "default" : "pointer", color: idx === zoneProducts.length-1 ? C.light : C.primary, display:"flex", opacity: idx === zoneProducts.length-1 ? 0.4 : 1 }}><IcoDown /></button>
                         </>
                       ) : (
@@ -1427,14 +1465,59 @@ function App() {
         </div>
       )}
 
-      {/* ══════════════ SUMMARY TAB（管理員：當月跨分院加總）══════════════ */}
+      {/* ══════════════ SUMMARY TAB（管理員：跨分院叫貨加總）══════════════ */}
       {tab === "summary" && isAdmin && (
         <div style={{ padding:"14px 16px 110px" }}>
-          <div style={{ fontWeight:700, fontSize:16, color:C.text, marginBottom:4 }}>{currentMonthLabel}叫貨總覽</div>
-          <div style={{ fontSize:12, color:C.sub, marginBottom:14 }}>所有分院本月叫貨品項加總，點品項可看分院明細</div>
 
-          {monthlySummary.length === 0 && (
-            <div style={{ textAlign:"center", color:C.sub, paddingTop:60 }}>本月還沒有任何分院叫貨</div>
+          {/* 月份切換列 */}
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", background:C.surface, borderRadius:14, padding:"10px 14px", marginBottom:10, border:`1px solid ${C.border}` }}>
+            <button onClick={() => {
+              setSummaryQuarter(null);
+              if (summaryMonth === 1) { setSummaryMonth(12); setSummaryYear(y => y - 1); }
+              else setSummaryMonth(m => m - 1);
+            }} style={{ background:"none", border:"none", fontSize:20, color:C.primary, cursor:"pointer", padding:"2px 8px", lineHeight:1 }}>◀</button>
+            <span style={{ fontWeight:800, fontSize:17, color:C.text }}>
+              {summaryYear} 年 {summaryQuarter === null ? `${summaryMonth} 月` : `第${summaryQuarter}季`}
+            </span>
+            <button onClick={() => {
+              setSummaryQuarter(null);
+              if (summaryMonth === 12) { setSummaryMonth(1); setSummaryYear(y => y + 1); }
+              else setSummaryMonth(m => m + 1);
+            }} style={{ background:"none", border:"none", fontSize:20, color:C.primary, cursor:"pointer", padding:"2px 8px", lineHeight:1 }}>▶</button>
+          </div>
+
+          {/* 選取季度 */}
+          <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginBottom:6, paddingLeft:2 }}>選取季度</div>
+          <div style={{ display:"flex", gap:6, marginBottom:14 }}>
+            {[1,2,3,4].map(qi => {
+              const isSelected = summaryQuarter === qi;
+              return (
+                <button key={qi} onClick={() => {
+                  if (isSelected) { setSummaryQuarter(null); }
+                  else { setSummaryQuarter(qi); setSummaryMonth(null); }
+                }}
+                  style={{ flex:1, background: isSelected ? C.primary : C.light, color: isSelected ? "#fff" : C.text, border:"none", borderRadius:10, padding:"9px 0", fontSize:13, fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>
+                  Q{qi}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 結果標題 */}
+          {summaryMonthList.length > 0 && (
+            <>
+              <div style={{ fontWeight:700, fontSize:15, color:C.text, marginBottom:4 }}>
+                {summaryYear}年 {summaryTitle} 叫貨總覽
+              </div>
+              <div style={{ fontSize:12, color:C.sub, marginBottom:12 }}>點品項可看各分院明細</div>
+            </>
+          )}
+
+          {summaryMonthList.length === 0 && (
+            <div style={{ textAlign:"center", color:C.sub, paddingTop:20 }}>請選擇月份或季度</div>
+          )}
+          {summaryMonthList.length > 0 && monthlySummary.length === 0 && (
+            <div style={{ textAlign:"center", color:C.sub, paddingTop:20 }}>選取期間內沒有任何叫貨紀錄</div>
           )}
 
           <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
@@ -1447,13 +1530,13 @@ function App() {
             ))}
           </div>
 
-          {monthlySummary.length > 0 && (
+          {summaryMonthList.length > 0 && monthlySummary.length > 0 && (
             <div style={{ position:"fixed", bottom:66, left:"50%", transform:"translateX(-50%)", width:"100%", maxWidth:480, padding:"10px 16px", background:`linear-gradient(to top, ${C.bg} 60%, transparent)` }}>
               <button onClick={() => {
                 copyTextToClipboard(monthlySummaryText);
-                setToast(`已複製${currentMonthLabel}叫貨總覽！`);
+                setToast(`已複製 ${summaryYear}年 ${summaryTitle} 叫貨總覽！`);
               }} style={{ ...btnPrimary, display:"flex", alignItems:"center", justifyContent:"center", gap:8 }}>
-                <IcoCopy /> 複製{currentMonthLabel}叫貨所有品項
+                <IcoCopy /> 複製 {summaryYear}年 {summaryTitle} 品項
               </button>
             </div>
           )}
