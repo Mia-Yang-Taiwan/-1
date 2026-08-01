@@ -320,49 +320,14 @@ function ProfileModal({ session, isAdmin, myName, myBranch, onClose, onUpdated, 
   const [resetTarget, setResetTarget] = useState(null);
   const [resetBusy, setResetBusy] = useState(false);
 
-  // 統一呼叫 Edge Function 的小工具
-  async function callAdminFn(payload) {
-    const { data, error } = await sb.functions.invoke("admin-reset-password", {
-      body: payload,
-    });
-    if (error) {
-      // FunctionsHttpError 等情況，嘗試取得伺服器回傳的實際錯誤訊息
-      let msg = error.message || "操作失敗";
-      try {
-        const ctx = error.context;
-        if (ctx && typeof ctx.json === "function") {
-          const body = await ctx.json();
-          if (body?.error) msg = body.error;
-        }
-      } catch {}
-      throw new Error(msg);
-    }
-    if (data?.error) throw new Error(data.error);
-    return data;
-  }
-
   async function loadMembers() {
     setMembersLoading(true);
     try {
-      const result = await sb.functions.invoke("admin-reset-password", {
-        body: { action: "list_members" },
-      });
-      if (result.error) {
-        let msg = result.error.message || JSON.stringify(result.error);
-        try {
-          const ctx = result.error.context;
-          if (ctx && typeof ctx.json === "function") {
-            const body = await ctx.json();
-            if (body?.error) msg = body.error;
-          }
-        } catch {}
-        setToast("❌ 錯誤：" + msg);
-        setMembersLoading(false);
-        return;
-      }
-      setMembers(result.data?.members || []);
+      const { data, error } = await sb.from("profiles").select("id, full_name, branch, role").order("full_name");
+      if (error) throw error;
+      setMembers(data || []);
     } catch (e) {
-      setToast("❌ 例外：" + String(e));
+      setToast("成員列表載入失敗：" + (e.message || String(e)));
     }
     setMembersLoading(false);
   }
@@ -420,25 +385,35 @@ function ProfileModal({ session, isAdmin, myName, myBranch, onClose, onUpdated, 
   async function handleResetMemberPassword(member) {
     setResetBusy(true);
     try {
-      await callAdminFn({ action: "reset_password", target_user_id: member.id });
+      const { data: { session: curSession } } = await sb.auth.getSession();
+      const res = await fetch(`${SUPABASE_URL}/functions/v1/admin-reset-password`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": SUPABASE_KEY,
+          "Authorization": `Bearer ${curSession.access_token}`,
+        },
+        body: JSON.stringify({ action: "reset_password", target_user_id: member.id }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || "重設失敗");
       setToast(`已將「${member.full_name || "該成員"}」的密碼重設為 000000`);
     } catch (e) {
-      setToast(e.message || "重設失敗，請check網路連線");
+      setToast(e.message || "重設失敗");
     }
     setResetBusy(false);
     setResetTarget(null);
   }
 
   async function updateMemberBranch(memberId, newBranch) {
-    // 先樂觀更新畫面，失敗再復原，介面反應比較快
     const prevMembers = members;
     setMembers(prev => prev.map(m => m.id === memberId ? { ...m, branch: newBranch } : m));
-    try {
-      await callAdminFn({ action: "update_branch", target_user_id: memberId, branch: newBranch });
-      setToast("分院已更新");
-    } catch (e) {
+    const { error } = await sb.from("profiles").update({ branch: newBranch }).eq("id", memberId);
+    if (error) {
       setMembers(prevMembers);
-      setToast(e.message || "分院更新失敗");
+      setToast("分院更新失敗（請確認 RLS 設定）");
+    } else {
+      setToast("分院已更新");
     }
   }
 
@@ -788,10 +763,9 @@ function App() {
   const [search,   setSearch]   = useState("");
   const [historySearch, setHistorySearch] = useState("");
   const [summaryDetail, setSummaryDetail] = useState(null);
-  const [selectedMonths, setSelectedMonths] = useState(() => {
-    const m = new Date().getMonth() + 1;
-    return [m]; // 預設選當月
-  });
+  const [summaryYear,  setSummaryYear]  = useState(() => new Date().getFullYear());
+  const [summaryMonth, setSummaryMonth] = useState(() => new Date().getMonth() + 1); // 1-12，null 代表看整季
+  const [summaryQuarter, setSummaryQuarter] = useState(null); // null | 1 | 2 | 3 | 4
   const [tab,      setTab]      = useState("order");
   const [toast,    setToast]    = useState("");
 
@@ -1008,9 +982,29 @@ function App() {
   // ── 管理員：當月所有分院叫貨加總 ─────────────────────────────────────────
   const currentMonthLabel = useMemo(() => `${new Date().getMonth() + 1}月`, []);
 
+  // 計算目前選取的月份清單（單月 or 整季）
+  const summaryMonthList = useMemo(() => {
+    if (summaryQuarter !== null) {
+      return [[1,2,3],[4,5,6],[7,8,9],[10,11,12]][summaryQuarter - 1];
+    }
+    return summaryMonth ? [summaryMonth] : [];
+  }, [summaryMonth, summaryQuarter]);
+
+  const summaryTitle = useMemo(() => {
+    if (summaryQuarter !== null) {
+      const q = [[1,2,3],[4,5,6],[7,8,9],[10,11,12]][summaryQuarter - 1];
+      return `第${summaryQuarter}季（${q[0]}～${q[2]}月）`;
+    }
+    return summaryMonth ? `${summaryMonth}月` : "";
+  }, [summaryMonth, summaryQuarter]);
+
   const monthlySummary = useMemo(() => {
-    const selectedLabels = selectedMonths.map(m => `${m}月`);
-    const filteredOrders = orders.filter(o => selectedLabels.includes(o.monthLabel));
+    const selectedLabels = summaryMonthList.map(m => `${m}月`);
+    const filteredOrders = orders.filter(o => {
+      if (!selectedLabels.includes(o.monthLabel)) return false;
+      const yr = o.time ? parseInt(o.time.split("/")[0]) : new Date().getFullYear();
+      return yr === summaryYear;
+    });
     const map = {};
     filteredOrders.forEach(o => {
       const branchName = o.branch || "內湖";
@@ -1021,24 +1015,11 @@ function App() {
       });
     });
     return Object.values(map).sort((a, b) => a.name.localeCompare(b.name, "zh-TW"));
-  }, [orders, selectedMonths]);
-
-  const summaryTitle = useMemo(() => {
-    if (selectedMonths.length === 0) return "（未選月份）";
-    const sorted = [...selectedMonths].sort((a, b) => a - b);
-    // 判斷是否剛好是一個季度
-    const quarters = [[1,2,3],[4,5,6],[7,8,9],[10,11,12]];
-    const qMatch = quarters.find(q =>
-      q.length === sorted.length && q.every((m, i) => m === sorted[i])
-    );
-    if (qMatch) return `第${quarters.indexOf(qMatch)+1}季（${qMatch[0]}～${qMatch[2]}月）`;
-    if (sorted.length === 1) return `${sorted[0]}月`;
-    return sorted.map(m => `${m}月`).join("、");
-  }, [selectedMonths]);
+  }, [orders, summaryMonthList, summaryYear]);
 
   const monthlySummaryText = useMemo(() =>
-    `${summaryTitle}叫貨總覽\n` + monthlySummary.map(i => `${i.name} * ${i.qty}${i.unit}`).join("\n"),
-    [monthlySummary, summaryTitle]
+    `${summaryYear}年 ${summaryTitle} 叫貨總覽\n` + monthlySummary.map(i => `${i.name} * ${i.qty}${i.unit}`).join("\n"),
+    [monthlySummary, summaryTitle, summaryYear]
   );
 
   // ── Order submit ──────────────────────────────────────────────────────────
@@ -1504,56 +1485,55 @@ function App() {
       {tab === "summary" && isAdmin && (
         <div style={{ padding:"14px 16px 110px" }}>
 
-          {/* 月份選取區 */}
-          <div style={{ background:C.surface, borderRadius:14, padding:"14px", marginBottom:14, border:`1px solid ${C.border}` }}>
-            {/* 季度快速選取 */}
-            <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginBottom:8, letterSpacing:"0.04em" }}>快速選取季度</div>
-            <div style={{ display:"flex", gap:6, marginBottom:12 }}>
-              {[[1,2,3],[4,5,6],[7,8,9],[10,11,12]].map((q, qi) => {
-                const isSelected = q.every(m => selectedMonths.includes(m)) && selectedMonths.length === q.length;
-                return (
-                  <button key={qi} onClick={() => setSelectedMonths(q)}
-                    style={{ flex:1, background: isSelected ? C.primary : C.light, color: isSelected ? "#fff" : C.text, border:"none", borderRadius:10, padding:"8px 0", fontSize:12, fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>
-                    Q{qi+1}
-                  </button>
-                );
-              })}
-            </div>
+          {/* 月份切換列 */}
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", background:C.surface, borderRadius:14, padding:"10px 14px", marginBottom:10, border:`1px solid ${C.border}` }}>
+            <button onClick={() => {
+              setSummaryQuarter(null);
+              if (summaryMonth === 1) { setSummaryMonth(12); setSummaryYear(y => y - 1); }
+              else setSummaryMonth(m => m - 1);
+            }} style={{ background:"none", border:"none", fontSize:20, color:C.primary, cursor:"pointer", padding:"2px 8px", lineHeight:1 }}>◀</button>
+            <span style={{ fontWeight:800, fontSize:17, color:C.text }}>
+              {summaryYear} 年 {summaryQuarter === null ? `${summaryMonth} 月` : `第${summaryQuarter}季`}
+            </span>
+            <button onClick={() => {
+              setSummaryQuarter(null);
+              if (summaryMonth === 12) { setSummaryMonth(1); setSummaryYear(y => y + 1); }
+              else setSummaryMonth(m => m + 1);
+            }} style={{ background:"none", border:"none", fontSize:20, color:C.primary, cursor:"pointer", padding:"2px 8px", lineHeight:1 }}>▶</button>
+          </div>
 
-            {/* 月份複選 */}
-            <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginBottom:8, letterSpacing:"0.04em" }}>或自選月份（可複選）</div>
-            <div style={{ display:"grid", gridTemplateColumns:"repeat(4, 1fr)", gap:6 }}>
-              {Array.from({length:12}, (_, i) => i + 1).map(m => {
-                const isSelected = selectedMonths.includes(m);
-                const hasData = orders.some(o => o.monthLabel === `${m}月`);
-                return (
-                  <button key={m} onClick={() => {
-                    setSelectedMonths(prev =>
-                      prev.includes(m) ? prev.filter(x => x !== m) : [...prev, m].sort((a,b) => a-b)
-                    );
-                  }}
-                    style={{ background: isSelected ? C.primary : hasData ? "#e8f0e4" : C.bg, color: isSelected ? "#fff" : hasData ? C.addBtn : C.light, border:`1.5px solid ${isSelected ? C.primary : hasData ? C.addBtn : C.border}`, borderRadius:10, padding:"8px 0", fontSize:13, fontWeight: isSelected || hasData ? 700 : 400, cursor:"pointer", fontFamily:"inherit" }}>
-                    {m}月
-                  </button>
-                );
-              })}
-            </div>
-            <div style={{ fontSize:11, color:C.sub, marginTop:8 }}>綠色框＝有叫貨紀錄的月份</div>
+          {/* 選取季度 */}
+          <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginBottom:6, paddingLeft:2 }}>選取季度</div>
+          <div style={{ display:"flex", gap:6, marginBottom:14 }}>
+            {[1,2,3,4].map(qi => {
+              const isSelected = summaryQuarter === qi;
+              return (
+                <button key={qi} onClick={() => {
+                  if (isSelected) { setSummaryQuarter(null); }
+                  else { setSummaryQuarter(qi); setSummaryMonth(null); }
+                }}
+                  style={{ flex:1, background: isSelected ? C.primary : C.light, color: isSelected ? "#fff" : C.text, border:"none", borderRadius:10, padding:"9px 0", fontSize:13, fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>
+                  Q{qi}
+                </button>
+              );
+            })}
           </div>
 
           {/* 結果標題 */}
-          <div style={{ fontWeight:700, fontSize:16, color:C.text, marginBottom:4 }}>
-            {summaryTitle} 叫貨總覽
-          </div>
-          <div style={{ fontSize:12, color:C.sub, marginBottom:14 }}>
-            所有分院指定期間叫貨品項加總，點品項可看分院明細
-          </div>
-
-          {selectedMonths.length === 0 && (
-            <div style={{ textAlign:"center", color:C.sub, paddingTop:40 }}>請先選擇月份</div>
+          {summaryMonthList.length > 0 && (
+            <>
+              <div style={{ fontWeight:700, fontSize:15, color:C.text, marginBottom:4 }}>
+                {summaryYear}年 {summaryTitle} 叫貨總覽
+              </div>
+              <div style={{ fontSize:12, color:C.sub, marginBottom:12 }}>點品項可看各分院明細</div>
+            </>
           )}
-          {selectedMonths.length > 0 && monthlySummary.length === 0 && (
-            <div style={{ textAlign:"center", color:C.sub, paddingTop:40 }}>選取期間內沒有任何叫貨紀錄</div>
+
+          {summaryMonthList.length === 0 && (
+            <div style={{ textAlign:"center", color:C.sub, paddingTop:20 }}>請選擇月份或季度</div>
+          )}
+          {summaryMonthList.length > 0 && monthlySummary.length === 0 && (
+            <div style={{ textAlign:"center", color:C.sub, paddingTop:20 }}>選取期間內沒有任何叫貨紀錄</div>
           )}
 
           <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
@@ -1566,13 +1546,13 @@ function App() {
             ))}
           </div>
 
-          {selectedMonths.length > 0 && monthlySummary.length > 0 && (
+          {summaryMonthList.length > 0 && monthlySummary.length > 0 && (
             <div style={{ position:"fixed", bottom:66, left:"50%", transform:"translateX(-50%)", width:"100%", maxWidth:480, padding:"10px 16px", background:`linear-gradient(to top, ${C.bg} 60%, transparent)` }}>
               <button onClick={() => {
                 copyTextToClipboard(monthlySummaryText);
-                setToast(`已複製${summaryTitle}叫貨總覽！`);
+                setToast(`已複製 ${summaryYear}年 ${summaryTitle} 叫貨總覽！`);
               }} style={{ ...btnPrimary, display:"flex", alignItems:"center", justifyContent:"center", gap:8 }}>
-                <IcoCopy /> 複製 {summaryTitle} 所有品項
+                <IcoCopy /> 複製 {summaryYear}年 {summaryTitle} 品項
               </button>
             </div>
           )}
