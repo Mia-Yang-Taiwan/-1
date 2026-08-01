@@ -384,23 +384,7 @@ function ProfileModal({ session, isAdmin, myName, myBranch, onClose, onUpdated, 
 
   async function handleResetMemberPassword(member) {
     setResetBusy(true);
-    try {
-      const { data: { session: curSession } } = await sb.auth.getSession();
-      const res = await fetch(`${SUPABASE_URL}/functions/v1/admin-reset-password`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "apikey": SUPABASE_KEY,
-          "Authorization": `Bearer ${curSession.access_token}`,
-        },
-        body: JSON.stringify({ action: "reset_password", target_user_id: member.id }),
-      });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.error || "重設失敗");
-      setToast(`已將「${member.full_name || "該成員"}」的密碼重設為 000000`);
-    } catch (e) {
-      setToast(e.message || "重設失敗");
-    }
+    setToast("重設密碼功能需要 Edge Function，目前暫時停用中");
     setResetBusy(false);
     setResetTarget(null);
   }
