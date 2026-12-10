@@ -56,30 +56,127 @@ async function getAuthHeader() {
   return { ...sbHeaders, "Authorization": `Bearer ${token}` };
 }
 
-// 從 Supabase 讀取一個 key 的 value
-async function sbGet(key) {
+// ── 安全同步（避免多人同時使用時互相覆寫）──────────────────────────────────
+// 資料以整個陣列存放在 warehouse_data 的一個 key 裡。舊做法是無條件覆寫，
+// 兩支手機同時編輯時後存的會蓋掉先存的；存檔失敗時，背景重新整理也會把
+// 本機尚未同步的修改沖掉。現在改成：
+//   1. 讀取時一併記住雲端的 updated_at（版本標記）與內容快照（base）。
+//   2. 寫入時用 PATCH 附帶「updated_at 必須等於 base」的條件；若別的裝置
+//      已先寫入，條件不成立、寫入 0 筆，不會覆寫對方的資料。
+//   3. 發生衝突時抓最新雲端資料，與本機修改做三方合併後再寫入：
+//      兩邊各自新增的都保留；一邊刪除、另一邊沒動的就刪除；
+//      同一筆兩邊都改過的，以雲端已存的為準並提醒使用者。
+//   4. 尚未同步成功的本機修改（dirty）不會被背景重新整理覆蓋，
+//      會在下一次同步／重新連線時自動重試。
+
+// 從 Supabase 讀取一個 key 的整列（value + updated_at）
+// 回傳 { value, updated_at }；雲端尚無此列回傳 null；讀取失敗回傳 { error:true }
+async function sbGetRow(key) {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/${TABLE}?key=eq.${encodeURIComponent(key)}&select=value`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/${TABLE}?key=eq.${encodeURIComponent(key)}&select=value,updated_at`, {
       headers: { "apikey": SUPABASE_KEY, "Authorization": headers.Authorization }
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { error: true };
     const data = await res.json();
-    return data.length > 0 ? data[0].value : null;
-  } catch { return null; }
+    return data.length > 0 ? data[0] : null;
+  } catch { return { error: true }; }
 }
 
-// 寫入或更新一個 key
-async function sbSet(key, value) {
+// 條件式寫入：只有雲端版本仍是 baseUpdatedAt 時才寫入
+// 回傳 { ok:true, updated_at } / { ok:false, conflict:true } / { ok:false, error:true }
+async function sbSetConditional(key, value, baseUpdatedAt) {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/${TABLE}`, {
-      method: "POST",
-      headers: { ...headers, "Prefer": "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify({ key, value, updated_at: new Date().toISOString() })
-    });
-    return res.ok;
-  } catch { return false; }
+    // 新的 updated_at 必須比 base 新，避免同毫秒撞版或裝置時鐘誤差
+    const baseMs = baseUpdatedAt ? Date.parse(baseUpdatedAt) : 0;
+    const updatedAt = new Date(Math.max(Date.now(), (isNaN(baseMs) ? 0 : baseMs) + 1)).toISOString();
+    let res;
+    if (baseUpdatedAt) {
+      res = await fetch(
+        `${SUPABASE_URL}/rest/v1/${TABLE}?key=eq.${encodeURIComponent(key)}&updated_at=eq.${encodeURIComponent(baseUpdatedAt)}`,
+        {
+          method: "PATCH",
+          headers: { ...headers, "Prefer": "return=representation" },
+          body: JSON.stringify({ value, updated_at: updatedAt })
+        }
+      );
+    } else {
+      // 雲端尚無此列：只新增、不覆寫（別人先建了就視為衝突，交給合併處理）
+      res = await fetch(`${SUPABASE_URL}/rest/v1/${TABLE}`, {
+        method: "POST",
+        headers: { ...headers, "Prefer": "resolution=ignore-duplicates,return=representation" },
+        body: JSON.stringify({ key, value, updated_at: updatedAt })
+      });
+    }
+    if (!res.ok) return { ok: false, error: true };
+    const data = await res.json().catch(() => []);
+    if (Array.isArray(data) && data.length > 0) {
+      return { ok: true, updated_at: data[0].updated_at || updatedAt };
+    }
+    return { ok: false, conflict: true };
+  } catch { return { ok: false, error: true }; }
+}
+
+// 每種資料的唯一識別：訂單用 uid（舊訂單沒有 uid 時退回 id+time），品項/區域用 id
+function itemKeyFor(storageKey, item) {
+  if (!item || typeof item !== "object") return String(item);
+  if (storageKey === "clinic_orders_v3") return item.uid || (item.id + "|" + item.time);
+  return String(item.id);
+}
+
+function sameItem(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// 三方合併：base = 上次同步的雲端快照，local = 本機修改，remote = 最新雲端
+// 回傳 { merged, conflicts }；conflicts = 同一筆兩邊都改過（或一邊刪一邊改）的筆數
+function mergeArrays(storageKey, base, local, remote) {
+  const baseArr = Array.isArray(base) ? base : [];
+  const localArr = Array.isArray(local) ? local : [];
+  const remoteArr = Array.isArray(remote) ? remote : [];
+  const keyOf = (item) => itemKeyFor(storageKey, item);
+  const baseMap = new Map(baseArr.map(i => [keyOf(i), i]));
+  const localMap = new Map(localArr.map(i => [keyOf(i), i]));
+  const remoteMap = new Map(remoteArr.map(i => [keyOf(i), i]));
+  let conflicts = 0;
+  const merged = [];
+
+  // 以雲端順序為主，套用本機的修改與刪除
+  for (const remoteItem of remoteArr) {
+    const k = keyOf(remoteItem);
+    const baseItem = baseMap.get(k);
+    const localItem = localMap.get(k);
+    if (baseItem === undefined) {
+      // 別人新增的：保留（若本機也新增了同 key 且內容不同，保留雲端版）
+      if (localItem !== undefined && !sameItem(localItem, remoteItem)) conflicts++;
+      merged.push(remoteItem);
+    } else if (localItem === undefined) {
+      // 本機刪除了：雲端沒被改過才真的刪；雲端改過則保留雲端版
+      if (!sameItem(baseItem, remoteItem)) { conflicts++; merged.push(remoteItem); }
+    } else if (sameItem(baseItem, localItem)) {
+      merged.push(remoteItem); // 本機沒動，用雲端版
+    } else if (sameItem(baseItem, remoteItem)) {
+      merged.push(localItem); // 只有本機改，用本機版
+    } else if (sameItem(localItem, remoteItem)) {
+      merged.push(remoteItem); // 兩邊改成一樣
+    } else {
+      conflicts++; merged.push(remoteItem); // 兩邊都改：保留已存入雲端的
+    }
+  }
+
+  // 本機新增的（base 與雲端都沒有）補進來；訂單放最前面維持「最新在上」
+  const additions = [];
+  for (const localItem of localArr) {
+    const k = keyOf(localItem);
+    if (!baseMap.has(k) && !remoteMap.has(k)) additions.push(localItem);
+    else if (baseMap.has(k) && !remoteMap.has(k) && !sameItem(baseMap.get(k), localItem)) {
+      // 別人刪除了、但本機改過：保留本機版，避免修改遺失
+      conflicts++; additions.push(localItem);
+    }
+  }
+  const isOrders = storageKey === "clinic_orders_v3";
+  return { merged: isOrders ? [...additions, ...merged] : [...merged, ...additions], conflicts };
 }
 
 // ── Default Data ─────────────────────────────────────────────────────────────
@@ -177,6 +274,43 @@ const DEFAULT_PRODUCTS = [
 
 const QTY_OPTIONS = [0, ...Array.from({length: 50}, (_, i) => i + 1)];
 
+// ── 品項分類（叫貨頁分組；A–E 區域保留為倉庫位置）────────────────────────────
+const CATEGORIES = ["針", "藥布類", "罐類容器", "廁所用品", "清潔消毒", "袋類包裝", "紙品單據", "防護用品", "治療與設備耗材", "其他"];
+
+// 既有 81 項的預設分類（依品項 id）；雲端品項若已存 category 欄位，以該欄位為準
+const DEFAULT_CATEGORY_BY_ID = {};
+{
+  const assign = (ids, cat) => ids.forEach(id => { DEFAULT_CATEGORY_BY_ID[id] = cat; });
+  assign([1,2,3,4], "紙品單據");
+  assign([5,9,10,11,12,13,14,19,20], "藥布類");
+  assign([6,15,16,30,63,67,68,69,70,71,72,73,75], "治療與設備耗材");
+  assign([7,8,60,61,62], "廁所用品");
+  assign([17,18,21,22,23,24,25,26,27,28,64,65], "罐類容器");
+  assign([29,31,32], "防護用品");
+  assign([33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,77,78,79,80,81], "針");
+  assign([52,53,54,55,56,59], "袋類包裝");
+  assign([57,58,66,74,76], "清潔消毒");
+}
+
+// 新品項依名稱猜分類（管理員可在編輯品項時改）
+function guessCategory(name) {
+  const n = name || "";
+  if (/針|磁珠|羊腸線/.test(n)) return "針";
+  if (/衛生紙|擦手紙|泡沫|馬桶|給皂/.test(n)) return "廁所用品";
+  if (/垃圾袋|酒精|清潔|消毒/.test(n)) return "清潔消毒";
+  if (/夾鏈袋|logo袋|包裝袋|藥袋/.test(n)) return "袋類包裝";
+  if (/口罩|手套/.test(n)) return "防護用品";
+  if (/膠布|繃帶|藥布|背膠|貼布|不織布/.test(n)) return "藥布類";
+  if (/罐|拔罐杯|保鮮盒|紙杯/.test(n)) return "罐類容器";
+  if (/處方單|掛號單|包藥紙/.test(n)) return "紙品單據";
+  return "其他";
+}
+
+function categoryOf(product) {
+  if (product.category && CATEGORIES.includes(product.category)) return product.category;
+  return DEFAULT_CATEGORY_BY_ID[product.id] || guessCategory(product.name);
+}
+
 const SK_PRODUCTS = "clinic_products_v3";
 const SK_ORDERS   = "clinic_orders_v3";
 const SK_ZONES    = "clinic_zones_v3";
@@ -250,6 +384,11 @@ const btnPrimary = {
 };
 
 const BRANCHES = ["內湖", "士林", "大直"];
+
+function sameOrder(a, b) {
+  if (a.uid && b.uid) return a.uid === b.uid;
+  return a.id === b.id && a.time === b.time;
+}
 
 function genOrderId(existingOrders, branch, month) {
   const label = `${month}月`;
@@ -745,6 +884,8 @@ function App() {
   const [orders,   setOrders]   = useState(() => localLoad(SK_ORDERS,   []));
   const [qty,      setQty]      = useState({});
   const [search,   setSearch]   = useState("");
+  const [activeCategory, setActiveCategory] = useState("全部");
+  const [collapsedCats, setCollapsedCats] = useState({});
   const [historySearch, setHistorySearch] = useState("");
   const [summaryDetail, setSummaryDetail] = useState(null);
   const [summaryYear,  setSummaryYear]  = useState(() => new Date().getFullYear());
@@ -777,7 +918,7 @@ function App() {
   const [editingOrderItems, setEditingOrderItems] = useState([]);
 
   // forms
-  const [form,     setForm]     = useState({ name:"", unit:"", note:"", zone:"A" });
+  const [form,     setForm]     = useState({ name:"", unit:"", note:"", zone:"A", category:"其他" });
   const [zoneForm, setZoneForm] = useState({ name:"" });
 
   // 個人資料 / 成員管理
@@ -828,54 +969,170 @@ function App() {
     })();
   }, [session]);
 
-  // ── 啟動 / 登入後 從 Supabase 載入資料 ──────────────────────────────────
-  const loadFromCloud = useCallback(async (silent) => {
-    if (!silent) setIsLoading(true);
+  // ── 安全同步狀態 ─────────────────────────────────────────────────────────
+  // baseRef：上次與雲端一致的快照 { value, updated_at }
+  // dirtyRef：本機已修改、尚未成功寫入雲端的最新值（背景刷新不得覆蓋）
+  const baseRef = useRef({});
+  const dirtyRef = useRef({});
+  const syncingRef = useRef({});
+  const syncTimeouts = useRef({});
+  const loadingRef = useRef(false);
+  const settersRef = useRef({});
+  settersRef.current = { [SK_PRODUCTS]: setProducts, [SK_ZONES]: setZones, [SK_ORDERS]: setOrders };
+  const stateRef = useRef({});
+  stateRef.current = { [SK_PRODUCTS]: products, [SK_ZONES]: zones, [SK_ORDERS]: orders };
+
+  function persistBase(key) {
+    try { localStorage.setItem(key + "_base", JSON.stringify(baseRef.current[key] || null)); } catch {}
+  }
+  function restoreBase(key) {
+    try {
+      const raw = localStorage.getItem(key + "_base");
+      if (raw) baseRef.current[key] = JSON.parse(raw);
+    } catch {}
+  }
+  function markPending(key, pending) {
+    try {
+      if (pending) localStorage.setItem(key + "_pending", "1");
+      else localStorage.removeItem(key + "_pending");
+    } catch {}
+  }
+
+  // 把某個 key 的本機修改寫入雲端；衝突時合併後重試，失敗時保留 dirty 待重試
+  const syncKey = useCallback(async (key) => {
+    if (syncingRef.current[key]) return;
+    if (!(key in dirtyRef.current)) return;
+    syncingRef.current[key] = true;
     setSyncStatus("syncing");
     try {
-      const [cloudProducts, cloudZones, cloudOrders] = await Promise.all([
-        sbGet(SK_PRODUCTS),
-        sbGet(SK_ZONES),
-        sbGet(SK_ORDERS),
-      ]);
-
-      if (cloudProducts) {
-        // 自動修復：同一區域內若有重複的 order 值，重新指派連續整數
-        const fixedProducts = (() => {
-          const byZone = {};
-          cloudProducts.forEach(p => {
-            if (!byZone[p.zone]) byZone[p.zone] = [];
-            byZone[p.zone].push(p);
-          });
-          const result = [];
-          Object.values(byZone).forEach(zProds => {
-            const sorted = [...zProds].sort((a, b) => (a.order || 0) - (b.order || 0) || a.id - b.id);
-            const orders = sorted.map(p => p.order);
-            const hasDupes = new Set(orders).size !== orders.length;
-            if (hasDupes) {
-              sorted.forEach((p, i) => result.push({ ...p, order: i + 1 }));
-            } else {
-              sorted.forEach(p => result.push(p));
-            }
-          });
-          return result;
-        })();
-        const hadFix = JSON.stringify(fixedProducts) !== JSON.stringify(cloudProducts);
-        setProducts(fixedProducts);
-        localSave(SK_PRODUCTS, fixedProducts);
-        if (hadFix) await sbSet(SK_PRODUCTS, fixedProducts); // 順便把修復後的資料存回雲端
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const value = dirtyRef.current[key];
+        const base = baseRef.current[key] || { value: null, updated_at: null };
+        const result = await sbSetConditional(key, value, base.updated_at);
+        if (result.ok) {
+          baseRef.current[key] = { value, updated_at: result.updated_at };
+          persistBase(key);
+          if (dirtyRef.current[key] === value) {
+            delete dirtyRef.current[key];
+            markPending(key, false);
+          }
+          setSyncStatus(Object.keys(dirtyRef.current).length ? "syncing" : "synced");
+          if (!(key in dirtyRef.current)) return;
+          continue; // 同步期間又有新修改，繼續寫最新值
+        }
+        if (result.conflict) {
+          const latest = await sbGetRow(key);
+          if (!latest || latest.error) { setSyncStatus("error"); return; }
+          const { merged, conflicts } = mergeArrays(key, base.value, dirtyRef.current[key], latest.value);
+          baseRef.current[key] = { value: latest.value, updated_at: latest.updated_at };
+          persistBase(key);
+          dirtyRef.current[key] = merged;
+          settersRef.current[key](merged);
+          localSave(key, merged);
+          setToast(conflicts > 0
+            ? "偵測到其他裝置的修改，已自動合併（同筆衝突以雲端為準）"
+            : "偵測到其他裝置的修改，已自動合併");
+          continue;
+        }
+        // 網路/伺服器錯誤：保留 dirty，下次背景同步或重新連線時重試
+        setSyncStatus("error");
+        return;
       }
-      if (cloudZones)    { setZones(cloudZones);       localSave(SK_ZONES,    cloudZones); }
-      if (cloudOrders)   { setOrders(cloudOrders);     localSave(SK_ORDERS,   cloudOrders); }
-
-      setSyncStatus("synced");
-    } catch {
       setSyncStatus("error");
     } finally {
-      if (!silent) setIsLoading(false);
+      syncingRef.current[key] = false;
     }
   }, []);
 
+  function debouncedSync(key, value) {
+    localSave(key, value);
+    dirtyRef.current[key] = value;
+    markPending(key, true);
+    clearTimeout(syncTimeouts.current[key]);
+    setSyncStatus("syncing");
+    syncTimeouts.current[key] = setTimeout(() => syncKey(key), 500);
+  }
+
+  // ── 啟動 / 登入後 從 Supabase 載入資料 ──────────────────────────────────
+  const loadFromCloud = useCallback(async (silent) => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
+    if (!silent) setIsLoading(true);
+    try {
+      const keys = [SK_PRODUCTS, SK_ZONES, SK_ORDERS];
+      const rows = await Promise.all(keys.map(k => sbGetRow(k)));
+      let hadError = false;
+      keys.forEach((key, i) => {
+        const row = rows[i];
+        if (row && row.error) { hadError = true; return; }
+        if (!baseRef.current[key]) restoreBase(key);
+        // 上次關閉前有未同步的本機修改：視為 dirty，交給 syncKey 合併寫入
+        if (!(key in dirtyRef.current)) {
+          try {
+            if (localStorage.getItem(key + "_pending") === "1" && baseRef.current[key]) {
+              dirtyRef.current[key] = stateRef.current[key];
+            }
+          } catch {}
+        }
+        if (key in dirtyRef.current) {
+          // 本機有未同步修改：不要用雲端資料覆蓋，改走合併寫入
+          if (row && !baseRef.current[key]) {
+            baseRef.current[key] = { value: row.value, updated_at: row.updated_at };
+            persistBase(key);
+          }
+          syncKey(key);
+          return;
+        }
+        if (row) {
+          let value = row.value;
+          if (key === SK_PRODUCTS && Array.isArray(value)) {
+            const byZone = {};
+            value.forEach(p => { if (!byZone[p.zone]) byZone[p.zone] = []; byZone[p.zone].push(p); });
+            const result = [];
+            Object.values(byZone).forEach(zProds => {
+              const sorted = [...zProds].sort((a, b) => (a.order || 0) - (b.order || 0) || a.id - b.id);
+              const ords = sorted.map(p => p.order);
+              if (new Set(ords).size !== ords.length) sorted.forEach((p, i) => result.push({ ...p, order: i + 1 }));
+              else sorted.forEach(p => result.push(p));
+            });
+            if (JSON.stringify(result) !== JSON.stringify(value)) {
+              baseRef.current[key] = { value, updated_at: row.updated_at };
+              persistBase(key);
+              dirtyRef.current[key] = result;
+              markPending(key, true);
+              settersRef.current[key](result);
+              localSave(key, result);
+              syncKey(key);
+              return;
+            }
+            value = result;
+          }
+          settersRef.current[key](value);
+          localSave(key, value);
+          baseRef.current[key] = { value, updated_at: row.updated_at };
+          persistBase(key);
+        } else if (!baseRef.current[key]) {
+          // 雲端尚無此列：以目前本機內容為 base，之後第一次寫入走新增
+          baseRef.current[key] = { value: stateRef.current[key], updated_at: null };
+          persistBase(key);
+        }
+      });
+      setSyncStatus(hadError ? "error"
+        : Object.keys(dirtyRef.current).length ? "syncing" : "synced");
+    } catch {
+      setSyncStatus("error");
+    } finally {
+      loadingRef.current = false;
+      if (!silent) setIsLoading(false);
+    }
+  }, [syncKey]);
+
+  // 重新連線時重試未同步的修改
+  useEffect(() => {
+    const onOnline = () => { Object.keys(dirtyRef.current).forEach(k => syncKey(k)); };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [syncKey]);
   useEffect(() => {
     if (session) loadFromCloud(false);
   }, [session, loadFromCloud]);
@@ -895,19 +1152,7 @@ function App() {
     return () => clearInterval(t);
   }, [session, loadFromCloud]);
 
-  // ── 資料變動時同步到 Supabase + localStorage ──────────────────────────────
-  const syncTimeouts = useRef({});
-
-  function debouncedSync(key, value) {
-    localSave(key, value);
-    clearTimeout(syncTimeouts.current[key]);
-    setSyncStatus("syncing");
-    syncTimeouts.current[key] = setTimeout(async () => {
-      const ok = await sbSet(key, value);
-      setSyncStatus(ok ? "synced" : "error");
-    }, 500);
-  }
-
+  // ── 資料變動時同步到 Supabase + localStorage（debouncedSync 定義於上方）──
   function updateProducts(updater) {
     setProducts(prev => {
       const next = typeof updater === "function" ? updater(prev) : updater;
@@ -945,6 +1190,22 @@ function App() {
     orderedProducts.filter(p => p.name.includes(search)),
     [orderedProducts, search]
   );
+
+  // 叫貨頁依分類分組（組內維持 A–E 區域順序，方便照倉庫位置拿取）
+  const groupedProducts = useMemo(() => {
+    const visible = (search || activeCategory === "全部")
+      ? filteredProducts
+      : filteredProducts.filter(p => categoryOf(p) === activeCategory);
+    return CATEGORIES
+      .map(cat => ({ cat, items: visible.filter(p => categoryOf(p) === cat) }))
+      .filter(g => g.items.length > 0);
+  }, [filteredProducts, activeCategory, search]);
+
+  const categoryCounts = useMemo(() => {
+    const counts = {};
+    products.forEach(p => { const c = categoryOf(p); counts[c] = (counts[c] || 0) + 1; });
+    return counts;
+  }, [products]);
 
   const selectedItems = useMemo(() =>
     orderedProducts.filter(p => qty[p.id] > 0).map(p => ({ ...p, qty: qty[p.id] })),
@@ -1014,6 +1275,7 @@ function App() {
     const monthLabel = `${month}月`;
     const id = genOrderId(orders, myBranch, month);
     const order = {
+      uid: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
       id, monthLabel, branch: myBranch,
       time: now.toLocaleString("zh-TW", { hour12: false }),
       items: selectedItems.map(i => ({ name: i.name, qty: i.qty, unit: i.unit })),
@@ -1042,7 +1304,7 @@ function App() {
     const finalItems = editingOrderItems.filter(item => item.qty > 0);
     if (finalItems.length === 0) { setToast("品項數量不可全部為0，如不需此單請直接刪除"); return; }
     updateOrders(prev => prev.map(o =>
-      (o.id === orderToEdit.id && o.time === orderToEdit.time) ? { ...o, items: finalItems } : o
+      sameOrder(o, orderToEdit) ? { ...o, items: finalItems } : o
     ));
     setOrderToEdit(null);
     setToast("訂單內容已更新！");
@@ -1050,7 +1312,7 @@ function App() {
 
   function handleDeleteOrder() {
     if (!isAdmin) { setToast("僅管理員可刪除訂單"); setOrderToDelete(null); return; }
-    updateOrders(prev => prev.filter(o => !(o.id === orderToDelete.id && o.time === orderToDelete.time)));
+    updateOrders(prev => prev.filter(o => !sameOrder(o, orderToDelete)));
     if (showOrderDetail === (orderToDelete.id + orderToDelete.time)) setShowOrderDetail(null);
     setOrderToDelete(null);
     setToast("訂單已刪除！");
@@ -1059,11 +1321,11 @@ function App() {
   // ── Product CRUD ──────────────────────────────────────────────────────────
   function openAdd() {
     const defaultZone = activeZone || (zones[0]?.id || "A");
-    setForm({ name:"", unit:"", note:"", zone: defaultZone });
+    setForm({ name:"", unit:"", note:"", zone: defaultZone, category:"其他" });
     setShowAdd(true);
   }
   function openEdit(p) {
-    setForm({ name: p.name, unit: p.unit, note: p.note, zone: p.zone || zones[0]?.id || "A" });
+    setForm({ name: p.name, unit: p.unit, note: p.note, zone: p.zone || zones[0]?.id || "A", category: categoryOf(p) });
     setEditItem(p);
   }
 
@@ -1071,7 +1333,7 @@ function App() {
     if (!form.name.trim()) { setToast("請輸入品名"); return; }
     const zoneProds = products.filter(p => p.zone === form.zone);
     const maxOrder = zoneProds.reduce((m, p) => Math.max(m, p.order || 0), 0);
-    const newP = { id: Date.now(), name: form.name.trim(), unit: form.unit.trim(), note: form.note.trim(), zone: form.zone, order: maxOrder + 1 };
+    const newP = { id: Date.now(), name: form.name.trim(), unit: form.unit.trim(), note: form.note.trim(), zone: form.zone, category: form.category === "其他" ? guessCategory(form.name.trim()) : form.category, order: maxOrder + 1 };
     updateProducts(prev => [...prev, newP]);
     setShowAdd(false);
     setToast("品項已新增並同步！");
@@ -1080,7 +1342,7 @@ function App() {
   function saveEdit() {
     if (!form.name.trim()) { setToast("請輸入品名"); return; }
     updateProducts(prev => prev.map(p => p.id === editItem.id
-      ? { ...p, name: form.name.trim(), unit: form.unit.trim(), note: form.note.trim(), zone: form.zone }
+      ? { ...p, name: form.name.trim(), unit: form.unit.trim(), note: form.note.trim(), zone: form.zone, category: form.category }
       : p
     ));
     setEditItem(null);
@@ -1247,59 +1509,81 @@ function App() {
           <div style={{ padding:"12px 16px 6px" }}>
             <div style={{ background:C.surface, borderRadius:12, display:"flex", alignItems:"center", padding:"9px 14px", gap:8, border:`1px solid ${C.border}` }}>
               <span style={{ color:C.sub }}><IcoSearch /></span>
-              <input value={search} onChange={e => setSearch(e.target.value)} placeholder="搜尋品項…"
+              <input value={search} onChange={e => { setSearch(e.target.value); setActiveCategory("全部"); }} placeholder="搜尋品項…"
                 style={{ border:"none", outline:"none", fontSize:15, flex:1, color:C.text, background:"transparent", fontFamily:"inherit" }} />
               {search && <button onClick={() => setSearch("")} style={{ background:"none", border:"none", color:C.sub, cursor:"pointer", fontSize:18, lineHeight:1 }}>✕</button>}
             </div>
           </div>
 
+          {/* 分類快速跳轉 */}
+          <div style={{ padding:"2px 16px 8px", display:"flex", gap:6, overflowX:"auto", WebkitOverflowScrolling:"touch" }}>
+            {["全部", ...CATEGORIES.filter(c => categoryCounts[c])].map(cat => {
+              const isActive = !search && activeCategory === cat;
+              const count = cat === "全部" ? products.length : categoryCounts[cat];
+              return (
+                <button key={cat} onClick={() => setActiveCategory(cat)}
+                  style={{ flexShrink:0, border:`1.5px solid ${isActive ? C.primary : C.border}`, background: isActive ? C.primary : C.surface, color: isActive ? "#fff" : C.text, borderRadius:20, padding:"6px 12px", fontSize:13, fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>
+                  {cat} {count}
+                </button>
+              );
+            })}
+          </div>
+
           <div style={{ padding:"4px 16px", display:"flex", flexDirection:"column", gap:8 }}>
-            {filteredProducts.length === 0 && (
+            {groupedProducts.length === 0 && (
               <div style={{ textAlign:"center", color:C.sub, padding:"48px 0" }}>找不到符合品項</div>
             )}
-            {(() => {
-              let lastZone = null; let rowIdx = 0;
-              return filteredProducts.map(p => {
-                const showZoneLabel = p.zone !== lastZone;
-                if (showZoneLabel) { lastZone = p.zone; rowIdx = 0; }
-                const q = qty[p.id] || 0;
-                const active = q > 0;
-                const rowColor = active ? C.selected : (rowIdx % 2 === 0 ? C.rowA : C.rowB);
-                rowIdx++;
-                const zoneName = zones.find(z => z.id === p.zone)?.name || p.zone;
-                return (
-                  <React.Fragment key={p.id}>
-                    {showZoneLabel && (
-                      <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginTop:4, marginBottom:0, paddingLeft:4, letterSpacing:"0.06em" }}>
-                        ── {zoneName} ──
-                      </div>
-                    )}
-                    <div style={{ background:rowColor, borderRadius:12, padding:"12px 14px", display:"flex", alignItems:"center", justifyContent:"space-between", gap:10, border:`1.5px solid ${active ? C.primary : C.border}`, transition:"all 0.15s" }}>
-                      <div style={{ flex:1, minWidth:0 }}>
-                        <div style={{ fontWeight:600, fontSize:15, color:C.text }}>{p.name}</div>
-                        {p.note && (
-                          <div style={{ display:"flex", alignItems:"center", gap:4, marginTop:3 }}>
-                            <span style={{ fontSize:12, color:C.accent, fontWeight:500 }}>📌 {p.note}</span>
+            {groupedProducts.map(({ cat, items }) => {
+              const collapsed = !search && collapsedCats[cat];
+              const selectedInCat = items.filter(p => (qty[p.id] || 0) > 0).length;
+              return (
+                <React.Fragment key={cat}>
+                  <button onClick={() => setCollapsedCats(prev => ({ ...prev, [cat]: !prev[cat] }))}
+                    style={{ display:"flex", alignItems:"center", justifyContent:"space-between", background:"none", border:"none", cursor:"pointer", fontFamily:"inherit", padding:"8px 4px 2px", marginTop:4 }}>
+                    <span style={{ fontSize:15, fontWeight:800, color:C.header, letterSpacing:"0.04em" }}>
+                      {cat} <span style={{ fontSize:12, fontWeight:600, color:C.sub }}>({items.length} 項)</span>
+                      {selectedInCat > 0 && (
+                        <span style={{ marginLeft:8, background:C.primary, color:"#fff", fontSize:11, fontWeight:700, padding:"2px 8px", borderRadius:20 }}>已選 {selectedInCat}</span>
+                      )}
+                    </span>
+                    <span style={{ color:C.sub, fontSize:12 }}>{collapsed ? "展開 ▼" : "收合 ▲"}</span>
+                  </button>
+                  {!collapsed && items.map((p, rowIdx) => {
+                    const q = qty[p.id] || 0;
+                    const active = q > 0;
+                    const rowColor = active ? C.selected : (rowIdx % 2 === 0 ? C.rowA : C.rowB);
+                    const zoneName = zones.find(z => z.id === p.zone)?.name || p.zone;
+                    return (
+                      <div key={p.id} style={{ background:rowColor, borderRadius:12, padding:"12px 14px", display:"flex", alignItems:"center", justifyContent:"space-between", gap:10, border:`1.5px solid ${active ? C.primary : C.border}`, transition:"all 0.15s" }}>
+                        <div style={{ flex:1, minWidth:0 }}>
+                          <div style={{ fontWeight:600, fontSize:15, color:C.text }}>
+                            {p.name}
+                            <span style={{ marginLeft:7, fontSize:11, fontWeight:700, color:C.sub, background:"rgba(255,255,255,0.55)", padding:"1px 7px", borderRadius:10 }}>{zoneName}</span>
                           </div>
-                        )}
-                      </div>
-                      <div style={{ display:"flex", alignItems:"center", gap:6, flexShrink:0 }}>
-                        <span style={{ fontSize:12, color:C.sub }}>{p.unit}</span>
-                        <div style={{ position:"relative" }}>
-                          <select value={q} onChange={e => setQty(prev => ({ ...prev, [p.id]: Number(e.target.value) }))}
-                            style={{ appearance:"none", background: active ? C.primary : C.light, color: active ? "#fff" : C.text, border:"none", borderRadius:10, padding:"7px 28px 7px 14px", fontSize:15, fontWeight:700, cursor:"pointer", outline:"none", fontFamily:"inherit", minWidth:64 }}>
-                            {QTY_OPTIONS.map(n => (
-                              <option key={n} value={n} style={{ background:"#fff", color:C.text }}>{n === 0 ? "－" : n}</option>
-                            ))}
-                          </select>
-                          <span style={{ position:"absolute", right:8, top:"50%", transform:"translateY(-50%)", pointerEvents:"none", color: active ? "rgba(255,255,255,0.7)" : C.sub, fontSize:10 }}>▼</span>
+                          {p.note && (
+                            <div style={{ display:"flex", alignItems:"center", gap:4, marginTop:3 }}>
+                              <span style={{ fontSize:12, color:C.accent, fontWeight:500 }}>📌 {p.note}</span>
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display:"flex", alignItems:"center", gap:6, flexShrink:0 }}>
+                          <span style={{ fontSize:12, color:C.sub }}>{p.unit}</span>
+                          <div style={{ position:"relative" }}>
+                            <select value={q} onChange={e => setQty(prev => ({ ...prev, [p.id]: Number(e.target.value) }))}
+                              style={{ appearance:"none", background: active ? C.primary : C.light, color: active ? "#fff" : C.text, border:"none", borderRadius:10, padding:"7px 28px 7px 14px", fontSize:15, fontWeight:700, cursor:"pointer", outline:"none", fontFamily:"inherit", minWidth:64 }}>
+                              {QTY_OPTIONS.map(n => (
+                                <option key={n} value={n} style={{ background:"#fff", color:C.text }}>{n === 0 ? "－" : n}</option>
+                              ))}
+                            </select>
+                            <span style={{ position:"absolute", right:8, top:"50%", transform:"translateY(-50%)", pointerEvents:"none", color: active ? "rgba(255,255,255,0.7)" : C.sub, fontSize:10 }}>▼</span>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  </React.Fragment>
-                );
-              });
-            })()}
+                    );
+                  })}
+                </React.Fragment>
+              );
+            })}
           </div>
 
           {selectedItems.length > 0 && (
@@ -1599,6 +1883,16 @@ function App() {
                 <span style={{ position:"absolute", right:12, top:"50%", transform:"translateY(-50%)", pointerEvents:"none", color:C.sub, fontSize:11 }}>▼</span>
               </div>
             </div>
+            <div>
+              <div style={{ fontSize:13, fontWeight:600, color:C.sub, marginBottom:6 }}>分類</div>
+              <div style={{ position:"relative" }}>
+                <select value={form.category} onChange={e => setForm(f => ({ ...f, category: e.target.value }))}
+                  style={{ ...inputStyle, appearance:"none", paddingRight:32 }}>
+                  {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+                <span style={{ position:"absolute", right:12, top:"50%", transform:"translateY(-50%)", pointerEvents:"none", color:C.sub, fontSize:11 }}>▼</span>
+              </div>
+            </div>
             <button onClick={saveAdd} style={{ ...btnPrimary, marginTop:4 }}>新增</button>
           </div>
         </Modal>
@@ -1626,6 +1920,16 @@ function App() {
                 <select value={form.zone} onChange={e => setForm(f => ({ ...f, zone: e.target.value }))}
                   style={{ ...inputStyle, appearance:"none", paddingRight:32 }}>
                   {zones.map(z => <option key={z.id} value={z.id}>{z.name}</option>)}
+                </select>
+                <span style={{ position:"absolute", right:12, top:"50%", transform:"translateY(-50%)", pointerEvents:"none", color:C.sub, fontSize:11 }}>▼</span>
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize:13, fontWeight:600, color:C.sub, marginBottom:6 }}>分類</div>
+              <div style={{ position:"relative" }}>
+                <select value={form.category} onChange={e => setForm(f => ({ ...f, category: e.target.value }))}
+                  style={{ ...inputStyle, appearance:"none", paddingRight:32 }}>
+                  {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
                 </select>
                 <span style={{ position:"absolute", right:12, top:"50%", transform:"translateY(-50%)", pointerEvents:"none", color:C.sub, fontSize:11 }}>▼</span>
               </div>
